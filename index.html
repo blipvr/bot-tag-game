@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bot Swing Tag</title>
+<style>
+body{margin:0;overflow:hidden;font-family:sans-serif}
+#help{position:fixed;top:8px;left:8px;right:8px;background:#000a;color:#fff;padding:8px;border-radius:8px;font-size:13px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="help">VR: push off floors and walls with your hands. A or X changes mode.<br>
+Computer: WASD move, drag to look, Space jump, 1/2/3 change mode.</div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+const V=THREE.Vector3;
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.append(renderer.domElement,VRButton.createButton(renderer));
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x9bd7ff);
+scene.add(new THREE.HemisphereLight(0xffffff,0x445533,2.2));
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.05,200);
+camera.position.y=1.5;
+const rig=new THREE.Group();rig.add(camera);scene.add(rig);
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+
+// ---------- Map: every block is climbable ----------
+const boxes=[];
+function block(x,y,z,w,h,d,color){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);scene.add(m);
+  boxes.push(new THREE.Box3().setFromObject(m));
+}
+block(0,-0.5,0,40,1,40,0x4d9a45);
+for(const s of [-20,20]){block(s,3,0,1,6,40,0x777788);block(0,3,s,40,6,1,0x777788);}
+[[-6,-6],[7,-5],[-8,7],[6,8],[0,-12]].forEach(([x,z])=>{
+  block(x,2.5,z,1.2,5,1.2,0x8a5a33);block(x,5.2,z,4,0.4,4,0x2f7d32);
+});
+block(0,0.5,-5,3,1,2,0xd09a52);block(3,1,3,2,2,2,0xd09a52);block(-4,0.75,2,2,1.5,3,0xd09a52);
+
+// Push a sphere out of the blocks. Returns the surface normal, or null.
+function pushOut(p,r){
+  let normal=null;
+  for(const b of boxes){
+    const c=b.clampPoint(p,new V()),d=p.clone().sub(c);let len=d.length();
+    if(len>=r)continue;
+    let n;
+    if(len>1e-5){n=d.divideScalar(len);p.copy(c).addScaledVector(n,r);}
+    else{ // centre is inside the block: leave by the nearest face
+      let best=1e9,axis,sign;
+      for(const a of ['x','y','z'])for(const [dist,s] of [[p[a]-b.min[a],-1],[b.max[a]-p[a],1]])
+        if(dist<best){best=dist;axis=a;sign=s;}
+      n=new V();n[axis]=sign;p[axis]=(sign>0?b.max[axis]:b.min[axis])+sign*r;
+    }
+    normal=n;
+  }
+  return normal;
+}
+
+// ---------- Original robot characters ----------
+function makeBot(){
+  const g=new THREE.Group(),mat=new THREE.MeshLambertMaterial({color:0xffffff});
+  const dark=new THREE.MeshBasicMaterial({color:0x111111});
+  const add=(geo,m,x,y,z)=>{const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);g.add(o);};
+  add(new THREE.BoxGeometry(0.6,0.5,0.45),mat,0,0.45,0);
+  add(new THREE.BoxGeometry(0.45,0.32,0.38),mat,0,0.9,0);
+  add(new THREE.BoxGeometry(0.34,0.1,0.03),dark,0,0.92,0.2);
+  add(new THREE.CylinderGeometry(0.015,0.015,0.25),dark,0,1.17,0);
+  add(new THREE.SphereGeometry(0.06),mat,0,1.32,0);
+  for(const s of [-1,1])add(new THREE.BoxGeometry(0.2,0.2,0.2),mat,s*0.5,0.25,0.1);
+  scene.add(g);return {g,mat};
+}
+
+// ---------- Players and modes ----------
+const MODES=['Classic Tag','Infection','Freeze Tag'];
+let mode=0,timeLeft=0,message='',restartIn=0;
+const player={isPlayer:true,pos:new V(),it:false,frozen:false,safe:0};
+const bots=Array.from({length:5},()=>({...makeBot(),pos:new V(),vy:0,it:false,frozen:false,safe:0}));
+const everyone=[player,...bots];
+
+function startRound(){
+  rig.position.set(0,0,8);vel.set(0,0,0);hands.forEach(h=>h.anchor=null);
+  bots.forEach((b,i)=>{b.pos.set(-8+i*4,0,-2-(i%2)*5);b.vy=0;});
+  everyone.forEach(e=>{e.it=false;e.frozen=false;e.safe=0;});
+  const it=bots[Math.floor(Math.random()*bots.length)];it.it=true;
+  everyone.forEach(e=>e.safe=3); // head start
+  timeLeft=90;restartIn=0;message='';
+}
+function end(text){message=text;restartIn=5;}
+
+function rules(){
+  for(const a of everyone){
+    if(a.safe>0||a.frozen)continue;
+    for(const b of everyone){
+      if(a===b||a.pos.distanceTo(b.pos)>0.9)continue;
+      if(a.it&&!b.it&&b.safe<=0&&!b.frozen){
+        if(mode===0){b.it=true;a.it=false;a.safe=2;b.safe=1;return;}
+        if(mode===1){b.it=true;b.safe=1;}
+        if(mode===2)b.frozen=true;
+      }else if(mode===2&&!a.it&&b.frozen){b.frozen=false;b.safe=2;}
+    }
+  }
+  const runners=everyone.filter(e=>!e.it);
+  if(mode===1&&!runners.length)end('Everyone is infected!');
+  else if(mode===2&&runners.every(e=>e.frozen))end('All frozen. The tagger wins!');
+  else if(timeLeft<=0)end(mode===0?(player.it?'Time! You lose.':'Time! You win.'):'Time! Runners win.');
+}
+
+function moveBots(dt){
+  for(const b of bots){
+    let target=null,flee=false,best=1e9;
+    if(!b.frozen&&!(b.it&&b.safe>0)){
+      for(const o of everyone){
+        if(o===b)continue;
+        const wanted=b.it?(!o.it&&!o.frozen):(o.it||(mode===2&&o.frozen));
+        const d=b.pos.distanceTo(o.pos);
+        if(wanted&&d<best){best=d;target=o;flee=!b.it&&o.it;}
+      }
+    }
+    if(target){
+      const dir=target.pos.clone().sub(b.pos).setY(0).normalize();
+      if(flee){ // run away, curving back towards the middle near walls
+        dir.negate();
+        if(Math.max(Math.abs(b.pos.x),Math.abs(b.pos.z))>14)
+          dir.addScaledVector(b.pos.clone().setY(0).normalize(),-1.5).normalize();
+      }
+      b.pos.addScaledVector(dir,(b.it?3.2:2.8)*dt);
+      b.g.rotation.y=Math.atan2(dir.x,dir.z);
+    }
+    b.vy-=9.8*dt;b.pos.y+=b.vy*dt;
+    const c=b.pos.clone();c.y+=0.45;
+    const n=pushOut(c,0.4);
+    if(n){
+      b.pos.copy(c);b.pos.y-=0.45;
+      if(n.y>0.5)b.vy=0;
+      else if(Math.abs(n.y)<0.5&&target)b.vy=4.5; // hop up obstacles
+    }
+    b.g.position.copy(b.pos);b.g.position.y+=b.frozen?0:Math.abs(Math.sin(performance.now()/120))*0.04;
+    b.mat.color.set(b.frozen?0x66ddff:b.it?0xff3b30:0xffd23f);
+  }
+}
+
+// ---------- Arm movement ----------
+const vel=new V(),history=[];
+const hands=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i);rig.add(grip);
+  const mesh=new THREE.Mesh(new THREE.BoxGeometry(0.14,0.14,0.14),new THREE.MeshLambertMaterial({color:0x33cccc}));
+  scene.add(mesh);
+  const h={grip,mesh,anchor:null,normal:null,source:null,pressed:false};
+  grip.addEventListener('connected',e=>h.source=e.data);
+  grip.addEventListener('disconnected',()=>{h.source=null;h.anchor=null;});
+  return h;
+});
+
+function armMove(dt){
+  rig.updateMatrixWorld(true);
+  const shift=new V();let gripping=0;
+  for(const h of hands){
+    h.mesh.visible=!!h.source;
+    if(!h.source)continue;
+    const down=!!h.source.gamepad?.buttons[4]?.pressed;
+    if(down&&!h.pressed){mode=(mode+1)%3;startRound();rig.updateMatrixWorld(true);}
+    h.pressed=down;
+    const want=h.grip.getWorldPosition(new V());
+    if(h.anchor){
+      const off=want.clone().sub(h.anchor);
+      if(off.dot(h.normal)>0.015||off.length()>0.8)h.anchor=null;
+    }
+    if(!h.anchor){
+      const p=want.clone(),n=pushOut(p,0.09);
+      if(n){h.anchor=p;h.normal=n;h.source.gamepad?.hapticActuators?.[0]?.pulse(0.4,30);}
+    }
+    if(h.anchor){shift.add(h.anchor).sub(want);gripping++;}
+    h.mesh.position.copy(h.anchor||want);
+    h.grip.getWorldQuaternion(h.mesh.quaternion);
+  }
+  if(player.frozen){vel.x=vel.z=0;gripping=0;shift.set(0,0,0);}
+  const before=rig.position.clone();
+  if(gripping){
+    rig.position.addScaledVector(shift,1/gripping);vel.set(0,0,0);
+  }else{
+    if(history.length){ // just let go: launch with the recent push speed
+      vel.set(0,0,0);history.forEach(v=>vel.add(v));
+      vel.multiplyScalar(1.2/history.length).clampLength(0,7);history.length=0;
+    }
+    vel.y-=9.8*dt;rig.position.addScaledVector(vel,dt);
+  }
+  collideBody();
+  if(gripping){
+    history.push(rig.position.clone().sub(before).divideScalar(dt));
+    if(history.length>6)history.shift();
+  }
+}
+
+function collideBody(){
+  rig.updateMatrixWorld(true);
+  const head=camera.getWorldPosition(new V());
+  for(const [drop,r] of [[0,0.18],[0.45,0.25]]){
+    const p=head.clone();p.y-=drop;const old=p.clone(),n=pushOut(p,r);
+    if(!n)continue;
+    const fix=p.sub(old);rig.position.add(fix);head.add(fix);
+    const into=vel.dot(n);if(into<0)vel.addScaledVector(n,-into);
+    if(n.y>0.5){vel.x*=0.85;vel.z*=0.85;}
+  }
+}
+
+// ---------- Computer controls ----------
+const keys={};let yaw=0,pitch=0;
+addEventListener('keydown',e=>{keys[e.code]=true;const m=['Digit1','Digit2','Digit3'].indexOf(e.code);if(m>=0){mode=m;startRound();}});
+addEventListener('keyup',e=>keys[e.code]=false);
+addEventListener('pointermove',e=>{if(e.buttons&&!renderer.xr.isPresenting){yaw-=e.movementX*0.004;pitch=THREE.MathUtils.clamp(pitch-e.movementY*0.004,-1.4,1.4);}});
+function desktopMove(dt){
+  hands.forEach(h=>h.mesh.visible=false);
+  camera.position.set(0,1.5,0);camera.rotation.set(pitch,yaw,0,'YXZ');
+  const f=(keys.KeyW?1:0)-(keys.KeyS?1:0),s=(keys.KeyD?1:0)-(keys.KeyA?1:0);
+  const dir=new V(s,0,-f).normalize().applyAxisAngle(new V(0,1,0),yaw);
+  const speed=player.frozen?0:4;vel.x=dir.x*speed;vel.z=dir.z*speed;
+  if(keys.Space&&Math.abs(vel.y)<0.2&&!player.frozen)vel.y=5;
+  vel.y-=9.8*dt;rig.position.addScaledVector(vel,dt);
+  // keep the standing body on the ground
+  rig.updateMatrixWorld(true);
+  const feet=rig.position.clone();feet.y+=0.3;const old=feet.clone(),n=pushOut(feet,0.3);
+  if(n){rig.position.add(feet.sub(old));if(n.y>0.5&&vel.y<0)vel.y=0;}
+  collideBody();
+}
+
+// ---------- Scoreboard ----------
+const canvas=document.createElement('canvas');canvas.width=512;canvas.height=128;
+const ctx=canvas.getContext('2d'),tex=new THREE.CanvasTexture(canvas);
+const hud=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,depthTest:false}));
+hud.scale.set(0.6,0.15,1);hud.position.set(0,0.28,-1);camera.add(hud);
+function drawHud(){
+  ctx.clearRect(0,0,512,128);ctx.fillStyle='rgba(0,0,0,.6)';ctx.fillRect(0,0,512,128);
+  ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='bold 34px sans-serif';
+  ctx.fillText(`${MODES[mode]}  ${Math.ceil(Math.max(0,timeLeft))}s`,256,50);
+  ctx.fillText(message||(player.frozen?'FROZEN! Wait for help':player.it?'You are IT!':'Run from red bots!'),256,100);
+  tex.needsUpdate=true;
+}
+
+const clock=new THREE.Clock();
+startRound();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),0.033)||0.016;
+  if(renderer.xr.isPresenting)armMove(dt);else desktopMove(dt);
+  if(rig.position.y<-5)rig.position.set(0,1,8);
+  camera.getWorldPosition(player.pos);player.pos.y-=1;
+  player.pos.y=Math.max(player.pos.y,0);
+  if(restartIn>0){restartIn-=dt;if(restartIn<=0)startRound();}
+  else{
+    timeLeft-=dt;everyone.forEach(e=>e.safe-=dt);
+    moveBots(dt);rules();
+  }
+  drawHud();renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
